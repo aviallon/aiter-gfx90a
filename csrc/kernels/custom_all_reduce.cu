@@ -192,16 +192,16 @@ static void _fused_allreduce_rmsnorm(fptr_t _fa,
                                      void* inp, void* residual_inp,
                                      void* residual_out, void* out,
                                      void* scale_out, void* w,
-                                     AiterDtype dtype, float eps,
+                                     AiterDtype dtype, AiterDtype out_dtype, float eps,
                                      int m, int n,
                                      bool use_1stage)
 {
     hipStream_t stream = aiter::getCurrentHIPStream();
     auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
-    bool use_fp8_per_token_quant = (scale_out != nullptr);
+    bool use_per_token_quant = (scale_out != nullptr);
 
 #define DISPATCH_AR_FUSION(DTYPE)                                \
-    if(!use_fp8_per_token_quant)                                 \
+    if(!use_per_token_quant)                                     \
     {                                                            \
         fa->dispatchFusedAllReduceRMSNorm<DTYPE>(                \
             stream,                                              \
@@ -217,18 +217,44 @@ static void _fused_allreduce_rmsnorm(fptr_t _fa,
     }                                                            \
     else                                                         \
     {                                                            \
-        fa->dispatchFusedAllReduceRMSNormQuant<DTYPE, fp8_type>( \
-            stream,                                              \
-            reinterpret_cast<DTYPE*>(inp),                       \
-            reinterpret_cast<DTYPE*>(residual_inp),              \
-            reinterpret_cast<DTYPE*>(residual_out),              \
-            reinterpret_cast<fp8_type*>(out),                    \
-            reinterpret_cast<float*>(scale_out),                 \
-            reinterpret_cast<DTYPE*>(w),                         \
-            eps,                                                 \
-            m,                                                   \
-            n,                                                   \
-            use_1stage);                                         \
+        /* per-token quant output type comes from ``out``: fp8 e4m3 */   \
+        /* (historical default) or int8 (w8a8 activation quant).   */   \
+        if(out_dtype == AITER_DTYPE_i8)                          \
+        {                                                        \
+            fa->dispatchFusedAllReduceRMSNormQuant<DTYPE, opus::i8_t>( \
+                stream,                                          \
+                reinterpret_cast<DTYPE*>(inp),                   \
+                reinterpret_cast<DTYPE*>(residual_inp),          \
+                reinterpret_cast<DTYPE*>(residual_out),          \
+                reinterpret_cast<opus::i8_t*>(out),              \
+                reinterpret_cast<float*>(scale_out),             \
+                reinterpret_cast<DTYPE*>(w),                     \
+                eps,                                             \
+                m,                                               \
+                n,                                               \
+                use_1stage);                                     \
+        }                                                        \
+        else if(out_dtype == AITER_DTYPE_fp8)                    \
+        {                                                        \
+            fa->dispatchFusedAllReduceRMSNormQuant<DTYPE, fp8_type>( \
+                stream,                                          \
+                reinterpret_cast<DTYPE*>(inp),                   \
+                reinterpret_cast<DTYPE*>(residual_inp),          \
+                reinterpret_cast<DTYPE*>(residual_out),          \
+                reinterpret_cast<fp8_type*>(out),                \
+                reinterpret_cast<float*>(scale_out),             \
+                reinterpret_cast<DTYPE*>(w),                     \
+                eps,                                             \
+                m,                                               \
+                n,                                               \
+                use_1stage);                                     \
+        }                                                        \
+        else                                                     \
+        {                                                        \
+            throw std::runtime_error(                            \
+                "fused_allreduce_rmsnorm_quant only supports fp8 and int8 " \
+                "outputs");                                      \
+        }                                                        \
     }
 
     switch(dtype)
@@ -470,14 +496,14 @@ void fused_allreduce_rmsnorm(fptr_t _fa,
         _fused_allreduce_rmsnorm(_fa,
                                  (void*)reg_ptr, res_inp.data_ptr(), res_out.data_ptr(),
                                  out.data_ptr(), nullptr, w.data_ptr(),
-                                 dtype, (float)eps, m, n, use_1stage);
+                                 dtype, out.dtype(), (float)eps, m, n, use_1stage);
     }
     else
     {
         _fused_allreduce_rmsnorm(_fa,
                                  inp.data_ptr(), res_inp.data_ptr(), res_out.data_ptr(),
                                  out.data_ptr(), nullptr, w.data_ptr(),
-                                 dtype, (float)eps, m, n, use_1stage);
+                                 dtype, out.dtype(), (float)eps, m, n, use_1stage);
     }
 }
 
@@ -509,14 +535,14 @@ void fused_allreduce_rmsnorm_quant(fptr_t _fa,
         _fused_allreduce_rmsnorm(_fa,
                                  (void*)reg_ptr, res_inp.data_ptr(), res_out.data_ptr(),
                                  out.data_ptr(), scale_out.data_ptr(), w.data_ptr(),
-                                 dtype, (float)eps, m, n, use_1stage);
+                                 dtype, out.dtype(), (float)eps, m, n, use_1stage);
     }
     else
     {
         _fused_allreduce_rmsnorm(_fa,
                                  inp.data_ptr(), res_inp.data_ptr(), res_out.data_ptr(),
                                  out.data_ptr(), scale_out.data_ptr(), w.data_ptr(),
-                                 dtype, (float)eps, m, n, use_1stage);
+                                 dtype, out.dtype(), (float)eps, m, n, use_1stage);
     }
 }
 

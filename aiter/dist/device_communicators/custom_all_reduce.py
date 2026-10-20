@@ -685,6 +685,7 @@ class CustomAllreduce:
         registered: bool = False,
         use_1stage: bool = False,
         post_per_token_quant: bool = False,
+        quant_dtype: Optional[torch.dtype] = None,
     ):
         if res_out is None:
             res_out = torch.empty_like(inp)
@@ -708,8 +709,13 @@ class CustomAllreduce:
             )
             return out, res_out
         else:
+            # Per-token quant output dtype: fp8 e4m3 (historical default) or
+            # int8 (w8a8 activation quant). The C++ dispatcher picks the
+            # quantization epilogue from ``out.dtype()``.
+            if quant_dtype is None:
+                quant_dtype = fp8
             if out is None:
-                out = torch.empty(inp.shape, dtype=fp8, device=inp.device)
+                out = torch.empty(inp.shape, dtype=quant_dtype, device=inp.device)
             assert is_weak_contiguous(out), "output tensor is not weak-contiguous"
             if scale_out is None:
                 scale_out = torch.empty(
@@ -770,6 +776,7 @@ class CustomAllreduce:
         weight: torch.Tensor,
         eps: float,
         use_1stage: bool,
+        quant_dtype: Optional[torch.dtype] = None,
     ):
         # when custom allreduce is disabled, this will be None
         if self.disabled or not self.should_custom_ar(input):
@@ -784,9 +791,14 @@ class CustomAllreduce:
                     registered=True,
                     use_1stage=use_1stage,
                     post_per_token_quant=True,
+                    quant_dtype=quant_dtype,
                 )
             else:
-                dummy_out = torch.zeros(input.shape, dtype=fp8, device=input.device)
+                dummy_out = torch.zeros(
+                    input.shape,
+                    dtype=fp8 if quant_dtype is None else quant_dtype,
+                    device=input.device,
+                )
                 dummy_scale_out = torch.zeros(
                     input.shape[:-1] + (1,), dtype=torch.float32, device=input.device
                 )
@@ -800,6 +812,7 @@ class CustomAllreduce:
                 registered=False,
                 use_1stage=use_1stage,
                 post_per_token_quant=True,
+                quant_dtype=quant_dtype,
             )
 
     def fused_ar_rms_per_group_quant(

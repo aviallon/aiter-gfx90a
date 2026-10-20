@@ -978,6 +978,39 @@ DINLINE opus::vector_t<opus::fp8_t, pack_size> packQuant(opus::vector_t<T, pack_
     return ret_val;
 }
 
+// Per-token quantized store of ``inp_pack / scale_functor`` into the output
+// quant type. fp8 keeps the packed hardware conversion of ``packQuant``;
+// int8 rounds to nearest with saturation, matching vLLM's
+// ``float_to_int8_rn`` (nearbyint + clamp) so the fused kernel quantizes
+// exactly like the unfused rms_norm + dynamic int8 quant chain.
+// NOTE: opus::fp32_to_i8_scaled_* is deliberately NOT used here -- it casts
+// with truncation toward zero, which biases every value by up to 1 LSB
+// relative to the round-to-nearest convention of the chain this replaces.
+template <typename OutT, typename T, int pack_size>
+DINLINE opus::vector_t<OutT, pack_size> packQuantTo(opus::vector_t<T, pack_size> inp_pack,
+                                                    T scale_functor)
+{
+    if constexpr(std::is_same_v<OutT, opus::fp8_t>)
+    {
+        return packQuant<T, pack_size>(inp_pack, scale_functor);
+    }
+    else
+    {
+        static_assert(std::is_same_v<OutT, opus::i8_t>,
+                      "packQuantTo supports opus::fp8_t and opus::i8_t outputs");
+        opus::vector_t<OutT, pack_size> ret_val;
+#pragma unroll
+        for(int i = 0; i < pack_size; ++i)
+        {
+            float x = upcast_s(inp_pack[i]) / upcast_s(scale_functor);
+            x       = nearbyintf(x);
+            x       = x < -128.f ? -128.f : (x > 127.f ? 127.f : x);
+            ret_val[i] = static_cast<opus::i8_t>(x);
+        }
+        return ret_val;
+    }
+}
+
 template <typename T, int pack_size>
 DINLINE opus::vector_t<T, pack_size> packDequant(opus::vector_t<opus::fp8_t, pack_size> inp_pack,
                                                  T scale_functor)
@@ -1499,15 +1532,23 @@ __device__ __forceinline__ void ar_fusion_epilogue(A& in,
     }
     else
     {
-        float FP8_UPBOUND = opus::cast<opus::fp32_t>(opus::numeric_limits<opus::fp8_t>::max());
+        // Quantized per-token output: the quant bound comes from the OUTPUT
+        // type (448 for fp8 e4m3, 127 for int8), so ``scale`` is the dequant
+        // multiplier in both cases -- the same convention as vLLM's
+        // dynamic per-token quant kernels (absmax / qmax).
+        float QMAX;
+        if constexpr(std::is_same_v<OutT, opus::fp8_t>)
+            QMAX = opus::cast<opus::fp32_t>(opus::numeric_limits<opus::fp8_t>::max());
+        else
+            QMAX = static_cast<float>(opus::numeric_limits<OutT>::max());
         using OP          = opus::vector_t<OutT, PACK_SIZE>;
         OP out_quant;
         A out;
         ar_fusion_epilogue_rms_norm<P, A, A, float, PACK_SIZE>(
             out, in, weight, eps, hidden_dim, block_size);
         float amax  = ar_fusion_epilogue_reduce_abs_max<A, PACK_SIZE>(out, block_size);
-        float scale = amax == 0.f ? 1.f : amax / FP8_UPBOUND;
-        out_quant   = packQuant<opus::fp32_t, PACK_SIZE>(out, scale);
+        float scale = amax == 0.f ? 1.f : amax / QMAX;
+        out_quant   = packQuantTo<OutT, opus::fp32_t, PACK_SIZE>(out, scale);
         if(active)
             *reinterpret_cast<OP*>(output + idx) = out_quant;
         if(threadIdx.x == 0)
