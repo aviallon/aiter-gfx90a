@@ -999,10 +999,17 @@ DINLINE opus::vector_t<OutT, pack_size> packQuantTo(opus::vector_t<T, pack_size>
         static_assert(std::is_same_v<OutT, opus::i8_t>,
                       "packQuantTo supports opus::fp8_t and opus::i8_t outputs");
         opus::vector_t<OutT, pack_size> ret_val;
+        // Multiply by the PRE-INVERTED scale, like vLLM's int8 chain
+        // (token_scale = 1.0f / token_scale; float_to_int8_rn(x * token_scale),
+        // fused_layernorm_dynamic_per_token_quant.cu:35-38): x*(1/s) and x/s
+        // differ by double rounding (±1 LSB flips near .5 boundaries), and
+        // this epilogue exists to quantize bit-identically to the chain it
+        // replaces.
+        float s_inv = 1.0f / upcast_s(scale_functor);
 #pragma unroll
         for(int i = 0; i < pack_size; ++i)
         {
-            float x = upcast_s(inp_pack[i]) / upcast_s(scale_functor);
+            float x = upcast_s(inp_pack[i]) * s_inv;
             x       = nearbyintf(x);
             x       = x < -128.f ? -128.f : (x > 127.f ? 127.f : x);
             ret_val[i] = static_cast<opus::i8_t>(x);
