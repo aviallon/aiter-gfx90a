@@ -687,6 +687,16 @@ class CustomAllreduce:
         post_per_token_quant: bool = False,
         quant_dtype: Optional[torch.dtype] = None,
     ):
+        """Fused all-reduce + add-RMSNorm (+ per-token quant).
+
+        ``post_per_token_quant=True`` quantizes the normed output per token;
+        ``quant_dtype`` selects the quant type (fp8 e4m3 default, int8 for w8a8
+        activation quant). The quantized epilogue lives in the shared
+        ``ar_fusion_epilogue``, so the one-stage, two-stage and split launchers
+        all carry it (compile-verified for int8); only the one-stage regime has
+        been measured so far -- callers gate on that (see
+        ``_rocm_aiter_fused_allreduce_rmsnorm_quant_impl`` in vLLM).
+        """
         if res_out is None:
             res_out = torch.empty_like(inp)
         reg = 0 if registered else self._pool["input"].data_ptr

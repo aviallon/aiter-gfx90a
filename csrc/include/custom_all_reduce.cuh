@@ -1547,7 +1547,23 @@ __device__ __forceinline__ void ar_fusion_epilogue(A& in,
         ar_fusion_epilogue_rms_norm<P, A, A, float, PACK_SIZE>(
             out, in, weight, eps, hidden_dim, block_size);
         float amax  = ar_fusion_epilogue_reduce_abs_max<A, PACK_SIZE>(out, block_size);
-        float scale = amax == 0.f ? 1.f : amax / QMAX;
+        float scale;
+        if constexpr(std::is_same_v<OutT, opus::fp8_t>)
+        {
+            scale = amax == 0.f ? 1.f : amax / QMAX;
+        }
+        else
+        {
+            // Match vLLM's int8 chain exactly:
+            //   scale = max(amax / 127, min_scaling_factor<int8_t>::val())
+            // with min_scaling_factor<int8_t> specialised to
+            // std::numeric_limits<float>::epsilon() (vLLM
+            // csrc/quantization/utils.cuh:57-61). The clamp is the contract:
+            // without it, near-zero rows (amax < ~1.5e-5) get a full-range q
+            // instead of vLLM's clamped one, and a subnormal amax/127 would
+            // divide by zero and saturate q to +-127.
+            scale = fmaxf(amax / QMAX, std::numeric_limits<float>::epsilon());
+        }
         out_quant   = packQuantTo<OutT, opus::fp32_t, PACK_SIZE>(out, scale);
         if(active)
             *reinterpret_cast<OP*>(output + idx) = out_quant;
