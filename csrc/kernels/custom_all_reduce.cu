@@ -17,6 +17,7 @@
 #include "custom_all_reduce.cuh"
 #include "aiter_stream.h"
 #include "aiter_tensor.h"
+#include <hipcub/hipcub.hpp>
 #include <cstring>
 
 using fp8_type = opus::fp8_t;

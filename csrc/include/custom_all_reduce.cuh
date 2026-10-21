@@ -21,6 +21,7 @@
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <hipcub/hipcub.hpp>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -1517,6 +1518,70 @@ __device__ __forceinline__ float ar_fusion_epilogue_reduce_abs_max(A& data, int 
     return acc;
 }
 
+// ---- Bit-parity with vLLM's norm+quant chain ----------------------------
+//
+// The fused kernels replace the unfused chain
+//   _C.fused_add_rms_norm + _C.dynamic_scaled_int8_quant
+// (vllm csrc/libtorch_stable/{layernorm_kernels.cu,quantization/w8a8/int8/
+// scaled_quant.cu}). To keep the model outputs IDENTICAL (the hybrid GDN
+// recurrent state amplifies even 1-LSB differences along a sequence --
+// measured 2026-10-21), the math below replicates those two kernels
+// expression-by-expression:
+//   * z = bf16(bf16(ar) + res)                                [residual out]
+//   * variance = sum_squares(z) with vLLM's _f16Vec order
+//     (pairwise-then-sequential over the 8-pack) reduced by
+//     hipcub::BlockReduce<float,1024>(Sum) over blockDim.x lanes -- hipcub IS
+//     vLLM's `cub` on ROCm (cub_helpers.h aliases it), so the fp32 sum order
+//     matches bit-for-bit; the launch must use the reference thread count
+//     (see allreduce_fusion_kernel_1stage_launcher).
+//   * normed_bf16 = bf16((float)z * rsqrt(variance/hidden + eps) * (float)w)
+//   * int8 quant = vLLM dynamic_scaled_int8_quant:
+//     scale_out = absmax/127 (no clamp), inv_s = absmax == 0 ? 0 : 127/absmax,
+//     q = float_to_int8_rn(normed * inv_s)  (nearbyint + saturate)
+// Valid for rows < 256 and hidden <= 8192 (the fused regime; outside it the
+// vLLM side falls back to the real chain).
+
+template <typename P, typename A, typename T, int PACK_SIZE>
+__device__ __forceinline__ void ar_fusion_epilogue_parity(
+    P& normed_bf16,
+    A& in,
+    P& weight,
+    float eps,
+    int hidden_dim,
+    int block_size)
+{
+    P z;
+#pragma unroll
+    for(int i = 0; i < PACK_SIZE; ++i)
+    {
+        z[i] = downcast_s<T>(in[i]);
+    }
+    float acc = 0.f;
+#pragma unroll
+    for(int i = 0; i < PACK_SIZE; i += 2)
+    {
+        float x0 = upcast_s(z[i]);
+        float x1 = upcast_s(z[i + 1]);
+        acc += x0 * x0 + x1 * x1;
+    }
+    __shared__ typename hipcub::BlockReduce<float, 1024>::TempStorage parity_reduce_ts;
+    acc = hipcub::BlockReduce<float, 1024>(parity_reduce_ts)
+              .Reduce(acc, hipcub::Sum{}, block_size);
+    __shared__ float parity_s_val;
+    if(threadIdx.x == 0)
+    {
+        parity_s_val = rsqrtf(acc / hidden_dim + eps);
+    }
+    __syncthreads();
+#pragma unroll
+    for(int i = 0; i < PACK_SIZE; ++i)
+    {
+        float x  = upcast_s(z[i]);
+        float wf = upcast_s(weight[i]);
+        normed_bf16[i] = downcast_s<T>(x * parity_s_val * wf);
+    }
+}
+
 template <typename P, typename A, typename T, typename OutT, int PACK_SIZE>
 __device__ __forceinline__ void ar_fusion_epilogue(A& in,
                                                    P& weight,
@@ -1531,51 +1596,60 @@ __device__ __forceinline__ void ar_fusion_epilogue(A& in,
 {
     if constexpr(std::is_same_v<T, OutT>)
     {
+        // Norm-only output: bit-parity with vLLM's fused_add_rms_norm.
         P out;
-        ar_fusion_epilogue_rms_norm<P, A, P, T, PACK_SIZE>(
+        ar_fusion_epilogue_parity<P, A, T, PACK_SIZE>(
             out, in, weight, eps, hidden_dim, block_size);
         if(active)
             *reinterpret_cast<P*>(output + idx) = out;
     }
-    else
+    else if constexpr(std::is_same_v<OutT, opus::fp8_t>)
     {
-        // Quantized per-token output: the quant bound comes from the OUTPUT
-        // type (448 for fp8 e4m3, 127 for int8), so ``scale`` is the dequant
-        // multiplier in both cases -- the same convention as vLLM's
-        // dynamic per-token quant kernels (absmax / qmax).
-        float QMAX;
-        if constexpr(std::is_same_v<OutT, opus::fp8_t>)
-            QMAX = opus::cast<opus::fp32_t>(opus::numeric_limits<opus::fp8_t>::max());
-        else
-            QMAX = static_cast<float>(opus::numeric_limits<OutT>::max());
-        using OP          = opus::vector_t<OutT, PACK_SIZE>;
+        // Legacy FP8 per-token path (upstream behaviour, unchanged).
+        float QMAX =
+            opus::cast<opus::fp32_t>(opus::numeric_limits<opus::fp8_t>::max());
+        using OP = opus::vector_t<OutT, PACK_SIZE>;
         OP out_quant;
         A out;
         ar_fusion_epilogue_rms_norm<P, A, A, float, PACK_SIZE>(
             out, in, weight, eps, hidden_dim, block_size);
-        float amax  = ar_fusion_epilogue_reduce_abs_max<A, PACK_SIZE>(out, block_size);
-        float scale;
-        if constexpr(std::is_same_v<OutT, opus::fp8_t>)
-        {
-            scale = amax == 0.f ? 1.f : amax / QMAX;
-        }
-        else
-        {
-            // Match vLLM's int8 chain exactly:
-            //   scale = max(amax / 127, min_scaling_factor<int8_t>::val())
-            // with min_scaling_factor<int8_t> specialised to
-            // std::numeric_limits<float>::epsilon() (vLLM
-            // csrc/quantization/utils.cuh:57-61). The clamp is the contract:
-            // without it, near-zero rows (amax < ~1.5e-5) get a full-range q
-            // instead of vLLM's clamped one, and a subnormal amax/127 would
-            // divide by zero and saturate q to +-127.
-            scale = fmaxf(amax / QMAX, std::numeric_limits<float>::epsilon());
-        }
-        out_quant   = packQuantTo<OutT, opus::fp32_t, PACK_SIZE>(out, scale);
+        float amax = ar_fusion_epilogue_reduce_abs_max<A, PACK_SIZE>(out, block_size);
+        float scale = amax == 0.f ? 1.f : amax / QMAX;
+        out_quant = packQuantTo<OutT, opus::fp32_t, PACK_SIZE>(out, scale);
         if(active)
             *reinterpret_cast<OP*>(output + idx) = out_quant;
         if(threadIdx.x == 0)
             scale_out[tidx] = scale;
+    }
+    else
+    {
+        // int8: bit-parity with vLLM's fused_add_rms_norm +
+        // dynamic_scaled_int8_quant (see the note above).
+        P normed;
+        ar_fusion_epilogue_parity<P, A, T, PACK_SIZE>(
+            normed, in, weight, eps, hidden_dim, block_size);
+        A abs_pack;
+#pragma unroll
+        for(int i = 0; i < PACK_SIZE; ++i)
+        {
+            abs_pack[i] = fabsf(upcast_s(normed[i]));
+        }
+        float absmax = ar_fusion_epilogue_reduce_abs_max<A, PACK_SIZE>(abs_pack, block_size);
+        float inv_s  = (absmax == 0.f) ? 0.f : 127.f / absmax;
+        using OP     = opus::vector_t<OutT, PACK_SIZE>;
+        OP out_quant;
+#pragma unroll
+        for(int i = 0; i < PACK_SIZE; ++i)
+        {
+            float x = upcast_s(normed[i]) * inv_s;
+            x       = nearbyintf(x);
+            x       = x < -128.f ? -128.f : (x > 127.f ? 127.f : x);
+            out_quant[i] = static_cast<OutT>(x);
+        }
+        if(active)
+            *reinterpret_cast<OP*>(output + idx) = out_quant;
+        if(threadIdx.x == 0)
+            scale_out[tidx] = absmax / 127.f;
     }
 }
 
@@ -1863,6 +1937,18 @@ void allreduce_fusion_kernel_1stage_launcher(RankData* _dp,
     int BLOCK_SIZE           = hidden_dim / PACK_SIZE;
     // pad to next multiple of WARP_SIZE for correct block reduction
     int LAUNCH_THREADS       = ((BLOCK_SIZE + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
+    if constexpr(!std::is_same_v<OutT, opus::fp8_t>)
+    {
+        // Bit-parity: vLLM's fused_add_rms_norm launches
+        // min(hidden_dim, rows < 256 ? 1024 : 256) threads and its
+        // hipcub::BlockReduce runs over blockDim.x lanes -- the fp32 sum
+        // ORDER depends on that lane count, so the parity paths must launch
+        // with the same count (padded kernel threads contribute zero).
+        // Regime: rows < 256 and hidden <= 8192 (the fused regime).
+        int rows        = size / hidden_dim;
+        int ref_threads = min(hidden_dim, rows < 256 ? 1024 : 256);
+        LAUNCH_THREADS  = ref_threads > LAUNCH_THREADS ? ref_threads : LAUNCH_THREADS;
+    }
     int token_num            = size / hidden_dim;
     if(token_num > kMaxBlocks)
         throw std::runtime_error(
