@@ -1538,8 +1538,11 @@ __device__ __forceinline__ float ar_fusion_epilogue_reduce_abs_max(A& data, int 
 //   * int8 quant = vLLM dynamic_scaled_int8_quant:
 //     scale_out = absmax/127 (no clamp), inv_s = absmax == 0 ? 0 : 127/absmax,
 //     q = float_to_int8_rn(normed * inv_s)  (nearbyint + saturate)
-// Valid for rows < 256 and hidden <= 8192 (the fused regime; outside it the
-// vLLM side falls back to the real chain).
+// Bit-parity holds for the ONE-STAGE launcher only (the vLLM side never
+// takes the parity paths elsewhere: its regime gate is use_1stage + rows<=80)
+// and for rows < 256, hidden <= 8192 -- the launch rule and the reduce width
+// mirror the reference only there. The 2-stage/split launchers share this
+// epilogue but are outside the parity contract.
 
 template <typename P, typename A, typename T, int PACK_SIZE>
 __device__ __forceinline__ void ar_fusion_epilogue_parity(
