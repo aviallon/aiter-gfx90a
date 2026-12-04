@@ -174,7 +174,12 @@ IS_HIP_EXTENSION = (
 )
 ROCM_VERSION = None
 if HIP_VERSION is not None:
-    ROCM_VERSION = tuple(int(v) for v in HIP_VERSION.split(".")[:2])
+    # hipconfig prints more than the version when it inherits LD_PRELOADed
+    # libraries (a profiling SDK banner lands on the same stdout), so read the
+    # first major.minor instead of splitting the whole output.
+    _match = re.search(r"(\d+)\.(\d+)", HIP_VERSION)
+    if _match is not None:
+        ROCM_VERSION = (int(_match.group(1)), int(_match.group(2)))
 
 # PyTorch releases have the version pattern major.minor.patch, whereas when
 # PyTorch is built from source, we append the git commit hash, which gives
